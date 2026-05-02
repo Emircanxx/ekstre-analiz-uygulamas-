@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.example.expenseapp">
+
+    <!-- Opsiyonel olarak, depolama iznine ihtiyacımız olabilir (Android 13 altı cihazlarda). Ancak ActivityResultContracts.GetContent() ContentProvider kullanır ve genellikle ekstra izin gerektirmez. -->
+    
+    <application
+        android:allowBackup="true"
+        android:label="Harcama Uygulaması"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.ExpenseApp">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.ExpenseApp">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
