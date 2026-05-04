@@ -1,5 +1,7 @@
 package com.example.expenseapp
 
+import android.content.Intent
+import androidx.lifecycle.lifecycleScope
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -30,8 +32,15 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.room.*
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.rememberCoroutineScope
 import java.time.DayOfWeek
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.time.temporal.TemporalAdjusters
 import java.util.*
@@ -39,17 +48,71 @@ import java.util.*
 enum class NavScreen(val label: String, val icon: ImageVector) {
     PANEL("Panel", Icons.Default.Dashboard),
     TRANSACTIONS("İşlemler", Icons.Default.SwapVert),
-    REPORTS("Raporlar", Icons.Default.PieChart),
-    GRAPHS("Grafikler", Icons.Default.BarChart)
+    REPORTS("Raporlar", Icons.Default.PieChart)
 }
 
-enum class ChartType {
-    DONUT,
-    PIE,
-    BAR
+@Entity(tableName = "expenses")
+data class Expense(
+        @PrimaryKey(autoGenerate = true) val id: Int = 0,
+        val date: LocalDateTime,
+        val place: String,
+        val amount: Double
+)
+
+class Converters {
+    @TypeConverter
+    fun fromTimestamp(value: String?): LocalDateTime? {
+        return value?.let { LocalDateTime.parse(it) }
+    }
+
+    @TypeConverter
+    fun dateToTimestamp(date: LocalDateTime?): String? {
+        return date?.toString()
+    }
 }
 
-data class Expense(val date: LocalDate, val place: String, val amount: Double)
+@Dao
+interface ExpenseDao {
+    @Query("SELECT * FROM expenses ORDER BY date DESC")
+    fun getAll(): Flow<List<Expense>>
+
+    @Insert
+    suspend fun insertAll(expenses: List<Expense>)
+
+    @Query("DELETE FROM expenses")
+    suspend fun deleteAll()
+
+    @Query("DELETE FROM expenses WHERE id = :expenseId")
+    suspend fun deleteById(expenseId: Int)
+
+    @Update
+    suspend fun update(expense: Expense)
+}
+
+@Database(entities = [Expense::class], version = 2)
+@TypeConverters(Converters::class)
+abstract class AppDatabase : RoomDatabase() {
+    abstract fun expenseDao(): ExpenseDao
+
+    companion object {
+        @Volatile
+        private var INSTANCE: AppDatabase? = null
+
+        fun getDatabase(context: android.content.Context): AppDatabase {
+            return INSTANCE ?: synchronized(this) {
+                val instance = Room.databaseBuilder(
+                        context.applicationContext,
+                        AppDatabase::class.java,
+                        "expense_database"
+                )
+                .fallbackToDestructiveMigration()
+                .build()
+                INSTANCE = instance
+                instance
+            }
+        }
+    }
+}
 
 enum class FilterType(val label: String) {
     DAILY("Bugün"),
@@ -63,6 +126,8 @@ enum class FilterType(val label: String) {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        handleSharedIntent(intent)
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).let { controller ->
@@ -85,14 +150,57 @@ class MainActivity : ComponentActivity() {
                             onPrimaryContainer = Color.White
                     )
 
-            MaterialTheme(colorScheme = darkColors) { ExpenseAppScreen() }
+            val db = AppDatabase.getDatabase(this)
+            val dao = db.expenseDao()
+
+            MaterialTheme(colorScheme = darkColors) { ExpenseAppScreen(dao) }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleSharedIntent(intent)
+    }
+
+    private fun handleSharedIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND) {
+            val type = intent.type
+            if (type != null) {
+                val sharedUri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                if (sharedUri != null) {
+                    lifecycleScope.launch {
+                        val db = AppDatabase.getDatabase(this@MainActivity)
+                        val dao = db.expenseDao()
+                        
+                        try {
+                            val parsedExpenses = parseCsv(sharedUri)
+                            val existingExpenses = dao.getAll().first()
+                            
+                            val newUniqueExpenses = parsedExpenses.filter { parsed ->
+                                !existingExpenses.any { existing -> 
+                                    existing.date == parsed.date && existing.amount == parsed.amount 
+                                }
+                            }
+                            val distinctNewExpenses = newUniqueExpenses.distinctBy { it.date to it.amount }
+
+                            if (distinctNewExpenses.isNotEmpty()) {
+                                dao.insertAll(distinctNewExpenses)
+                            }
+                        } catch (e: Exception) {
+                            e.printStackTrace()
+                        }
+                    }
+                }
+            }
         }
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    fun ExpenseAppScreen() {
-        var expenses by remember { mutableStateOf<List<Expense>>(emptyList()) }
+    fun ExpenseAppScreen(dao: ExpenseDao) {
+        val coroutineScope = rememberCoroutineScope()
+        val expenses by dao.getAll().collectAsState(initial = emptyList())
+        
         var selectedFilter by remember { mutableStateOf(FilterType.ALL) }
         var referenceDate by remember { mutableStateOf(LocalDate.now()) }
         var currentScreen by remember { mutableStateOf(NavScreen.PANEL) }
@@ -106,7 +214,7 @@ class MainActivity : ComponentActivity() {
         val filteredExpenses =
                 remember(expenses, selectedFilter, referenceDate, customDateRange) {
                     when (selectedFilter) {
-                        FilterType.DAILY -> expenses.filter { it.date == referenceDate }
+                        FilterType.DAILY -> expenses.filter { it.date.toLocalDate() == referenceDate }
                         FilterType.WEEKLY -> {
                             val startOfWeek =
                                     referenceDate.with(
@@ -114,7 +222,7 @@ class MainActivity : ComponentActivity() {
                                     )
                             val endOfWeek = startOfWeek.plusDays(6)
                             expenses.filter {
-                                !it.date.isBefore(startOfWeek) && !it.date.isAfter(endOfWeek)
+                                !it.date.toLocalDate().isBefore(startOfWeek) && !it.date.toLocalDate().isAfter(endOfWeek)
                             }
                         }
                         FilterType.MONTHLY ->
@@ -127,7 +235,7 @@ class MainActivity : ComponentActivity() {
                         FilterType.CUSTOM -> {
                             customDateRange?.let { (start, end) ->
                                 expenses.filter {
-                                    !it.date.isBefore(start) && !it.date.isAfter(end)
+                                    !it.date.toLocalDate().isBefore(start) && !it.date.toLocalDate().isAfter(end)
                                 }
                             }
                                     ?: expenses
@@ -150,18 +258,51 @@ class MainActivity : ComponentActivity() {
                 ) { uri: Uri? ->
                     uri?.let {
                         val parsedExpenses = parseCsv(it)
-                        expenses = parsedExpenses
+                        coroutineScope.launch {
+                            val existingExpenses = dao.getAll().first()
+                            
+                            // Yeni eklenen verileri tarihe ve miktara göre filtrele (yazım düzeltmesi olsa bile aynı işlemi saat/dakika/miktardan tanır)
+                            val newUniqueExpenses = parsedExpenses.filter { parsed ->
+                                !existingExpenses.any { existing -> 
+                                    existing.date == parsed.date && existing.amount == parsed.amount 
+                                }
+                            }
+                            // Kendi içinde de aynı olanları (hatalı csv vb) teke düşür
+                            val distinctNewExpenses = newUniqueExpenses.distinctBy { it.date to it.amount }
+
+                            if (distinctNewExpenses.isNotEmpty()) {
+                                dao.insertAll(distinctNewExpenses)
+                            }
+                        }
                     }
                 }
 
         Scaffold(
                 modifier = Modifier.fillMaxSize().statusBarsPadding().imePadding(),
                 floatingActionButton = {
-                    FloatingActionButton(
-                            onClick = { launcher.launch("*/*") },
-                            containerColor = Color(0xFF6366F1),
-                            contentColor = Color.White
-                    ) { Icon(Icons.Default.UploadFile, contentDescription = null) }
+                    Row(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (expenses.isNotEmpty()) {
+                            FloatingActionButton(
+                                    onClick = {
+                                        val fixedExpenses = expenses.map { it.copy(place = fixEncodingErrors(it.place)) }
+                                        coroutineScope.launch {
+                                            dao.deleteAll()
+                                            dao.insertAll(fixedExpenses)
+                                        }
+                                    },
+                                    containerColor = Color(0xFF10B981),
+                                    contentColor = Color.White
+                            ) { Icon(Icons.Default.AutoFixHigh, contentDescription = "Metinleri Düzelt") }
+                        }
+                        FloatingActionButton(
+                                onClick = { launcher.launch("*/*") },
+                                containerColor = Color(0xFF6366F1),
+                                contentColor = Color.White
+                        ) { Icon(Icons.Default.UploadFile, contentDescription = "CSV Yükle") }
+                    }
                 },
                 bottomBar = {
                     Column(modifier = Modifier.background(Color(0xFF1E293B))) {
@@ -277,21 +418,18 @@ class MainActivity : ComponentActivity() {
                                 NavScreen.TRANSACTIONS ->
                                         TransactionsScreen(
                                                 filteredExpenses,
-                                                searchQuery,
-                                                onSearchQueryChange = { searchQuery = it }
+                                                searchQuery
                                         )
                                 NavScreen.REPORTS ->
                                         ReportsScreen(
                                                 expenses = filteredExpenses,
                                                 searchQuery = reportsSearchQuery,
-                                                onSearchQueryChange = { reportsSearchQuery = it },
                                                 onCategoryClick = { selectedCategoryDetail = it },
                                                 onSeeAllClick = { showAllCategoriesSheet = true },
                                                 selectedFilter = selectedFilter,
                                                 referenceDate = referenceDate,
                                                 customDateRange = customDateRange
                                         )
-                                NavScreen.GRAPHS -> GraphsScreen(filteredExpenses, topPlaces)
                             }
                         }
                     }
@@ -333,7 +471,7 @@ class MainActivity : ComponentActivity() {
     fun PanelScreen(expenses: List<Expense>) {
         LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
+                contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 88.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp)
         ) { item { DashboardSummary(expenses) } }
     }
@@ -341,8 +479,7 @@ class MainActivity : ComponentActivity() {
     @Composable
     fun TransactionsScreen(
             expenses: List<Expense>,
-            searchQuery: String,
-            onSearchQueryChange: (String) -> Unit
+            searchQuery: String
     ) {
         val sortedExpenses =
                 remember(expenses, searchQuery) {
@@ -351,8 +488,11 @@ class MainActivity : ComponentActivity() {
                             .sortedByDescending { it.date }
                 }
 
-        Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(
+                    contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 88.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 items(sortedExpenses) { exp -> ModernExpenseItem(exp) }
             }
         }
@@ -362,7 +502,6 @@ class MainActivity : ComponentActivity() {
     fun ReportsScreen(
             expenses: List<Expense>,
             searchQuery: String,
-            onSearchQueryChange: (String) -> Unit,
             onCategoryClick: (String) -> Unit,
             onSeeAllClick: () -> Unit,
             selectedFilter: FilterType,
@@ -394,8 +533,8 @@ class MainActivity : ComponentActivity() {
                         }
                         FilterType.ALL -> {
                             if (expenses.isNotEmpty()) {
-                                val minDate = expenses.minOf { it.date }
-                                val maxDate = expenses.maxOf { it.date }
+                                val minDate = expenses.minOf { it.date.toLocalDate() }
+                                val maxDate = expenses.maxOf { it.date.toLocalDate() }
                                 java.time.temporal.ChronoUnit.DAYS
                                         .between(minDate, maxDate)
                                         .coerceAtLeast(0) + 1
@@ -418,7 +557,7 @@ class MainActivity : ComponentActivity() {
 
         LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
+                contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 88.dp),
                 verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
             item {
@@ -765,163 +904,6 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    fun GraphsScreen(expenses: List<Expense>, topPlaces: List<Pair<String, Double>>) {
-        var chartType by remember { mutableStateOf(ChartType.DONUT) }
-
-        LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(20.dp)
-        ) {
-            item {
-                DashboardCard("Grafik Görünümü") {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Row(
-                                modifier =
-                                        Modifier.fillMaxWidth()
-                                                .background(
-                                                        Color(0xFF0F172A),
-                                                        RoundedCornerShape(12.dp)
-                                                )
-                                                .padding(4.dp),
-                                horizontalArrangement = Arrangement.SpaceEvenly
-                        ) {
-                            ChartTypeButton(
-                                    "Halka",
-                                    Icons.Default.DonutSmall,
-                                    chartType == ChartType.DONUT
-                            ) { chartType = ChartType.DONUT }
-                            ChartTypeButton(
-                                    "Pasta",
-                                    Icons.Default.PieChart,
-                                    chartType == ChartType.PIE
-                            ) { chartType = ChartType.PIE }
-                            ChartTypeButton(
-                                    "Çubuk",
-                                    Icons.Default.BarChart,
-                                    chartType == ChartType.BAR
-                            ) { chartType = ChartType.BAR }
-                        }
-
-                        Spacer(modifier = Modifier.height(32.dp))
-
-                        Box(modifier = Modifier.size(250.dp)) {
-                            when (chartType) {
-                                ChartType.DONUT -> DonutChart(topPlaces, isPie = false)
-                                ChartType.PIE -> DonutChart(topPlaces, isPie = true)
-                                ChartType.BAR -> BarChart(topPlaces)
-                            }
-                        }
-                    }
-                }
-            }
-
-            item {
-                DashboardCard("Kategori Listesi") {
-                    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                        topPlaces.forEachIndexed { index, (place, amount) ->
-                            Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(
-                                            modifier =
-                                                    Modifier.size(10.dp)
-                                                            .background(
-                                                                    getChartColor(index),
-                                                                    CircleShape
-                                                            )
-                                    )
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Text(place, color = Color.White)
-                                }
-                                Text(
-                                        "${"%.2f".format(amount)} ₺",
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color.LightGray
-                                )
-                            }
-                            Divider(color = Color.Gray.copy(alpha = 0.1f))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    @Composable
-    fun ChartTypeButton(
-            label: String,
-            icon: ImageVector,
-            isSelected: Boolean,
-            onClick: () -> Unit
-    ) {
-        IconButton(
-                onClick = onClick,
-                modifier =
-                        Modifier.background(
-                                        if (isSelected) Color(0xFF6366F1) else Color.Transparent,
-                                        RoundedCornerShape(8.dp)
-                                )
-                                .padding(horizontal = 12.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                        icon,
-                        contentDescription = null,
-                        tint = if (isSelected) Color.White else Color.Gray
-                )
-                if (isSelected) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(label, color = Color.White, style = MaterialTheme.typography.labelLarge)
-                }
-            }
-        }
-    }
-
-    @Composable
-    fun BarChart(data: List<Pair<String, Double>>) {
-        val maxVal = data.maxOfOrNull { Math.abs(it.second) } ?: 1.0
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val barWidth = size.width / (data.size * 2f)
-            data.forEachIndexed { index, (_, value) ->
-                val barHeight = (Math.abs(value) / maxVal).toFloat() * size.height
-                drawRect(
-                        color = getChartColor(index),
-                        topLeft =
-                                androidx.compose.ui.geometry.Offset(
-                                        x = index * barWidth * 2f + barWidth / 2f,
-                                        y = size.height - barHeight
-                                ),
-                        size = androidx.compose.ui.geometry.Size(barWidth, barHeight)
-                )
-            }
-        }
-    }
-
-    @Composable
-    fun DonutChart(data: List<Pair<String, Double>>, isPie: Boolean = false) {
-        val total = data.sumOf { Math.abs(it.second) }
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            var startAngle = -90f
-            data.forEachIndexed { index, (_, value) ->
-                val sweepAngle = (Math.abs(value) / total).toFloat() * 360f
-                drawArc(
-                        color = getChartColor(index),
-                        startAngle = startAngle,
-                        sweepAngle = sweepAngle,
-                        useCenter = isPie,
-                        style =
-                                if (isPie) androidx.compose.ui.graphics.drawscope.Fill
-                                else androidx.compose.ui.graphics.drawscope.Stroke(width = 50f)
-                )
-                startAngle += sweepAngle
-            }
-        }
-    }
-
-    @Composable
     fun LegendItem(label: String, color: Color, onClick: () -> Unit = {}) {
         Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1020,7 +1002,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     fun ModernExpenseItem(exp: Expense) {
-        val dateFormatter = DateTimeFormatter.ofPattern("dd MMM yyyy", Locale("tr"))
+        val dateFormatter = DateTimeFormatter.ofPattern("dd MMM yyyy HH:mm", Locale("tr"))
         Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
@@ -1302,6 +1284,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun fixEncodingErrors(text: String): String {
+        return text.replace("ý", "i")
+            .replace("Ý", "İ")
+            .replace("þ", "ş")
+            .replace("Þ", "Ş")
+            .replace("ð", "ğ")
+            .replace("Ð", "Ğ")
+            .replace("æ", "ö") 
+            .replace("Æ", "Ö")
+            .replace("ç", "ç")
+            .replace("Ç", "Ç")
+    }
+
     private fun formatMerchantName(name: String): String {
         var result = name
             .replace("\uFFFD", "") // Bozuk karakterleri kaldır
@@ -1356,8 +1351,6 @@ class MainActivity : ComponentActivity() {
                 content.lines().forEach { line ->
                     val trimmedLine = line.trim()
                     
-                    // Sadece tarihle başlayan (ve dolayısıyla geçerli işlem olan) satırları alıyoruz
-                    // Yukarıda bahsettiğiniz gereksiz Akbank başlığı, IBAN, Kullanılabilir Bakiye, vs. hepsi otomatik eleniyor.
                     if (!startWithDateRegex.containsMatchIn(trimmedLine)) {
                         return@forEach
                     }
@@ -1365,21 +1358,31 @@ class MainActivity : ComponentActivity() {
                     val delimiter = if (trimmedLine.count { it == ';' } >= 3) ';' else if (trimmedLine.count { it == '\t' } >= 3) '\t' else ','
                     val tokens = trimmedLine.split(delimiter).map { it.trim() }
                     
-                    // Eğer satırda yeterli sütun yoksa girmeyelim
                     if (tokens.size < 4) return@forEach
 
-                    // 1. Kısım: Tarih (tokens[0]) -> Örn: 2026-04-28-09.19.16.693673
-                    val dateStrMatch = startWithDateRegex.find(tokens[0])
-                    val foundDate = if (dateStrMatch != null) {
-                        try {
-                            val ds = dateStrMatch.value // 2026-04-28
-                            if (ds.contains("-")) LocalDate.parse(ds) else LocalDate.parse(ds, DateTimeFormatter.ofPattern("dd.MM.yyyy"))
-                        } catch (e: Exception) { null }
-                    } else null
+                    val dateStr = tokens[0]
+                    val foundDate = try {
+                        if (dateStr.contains("-") && dateStr.contains(".")) {
+                            // Format: 2026-05-01-16.18.25.544143
+                            val parts = dateStr.split("-")
+                            if (parts.size >= 4) {
+                                val datePart = "${parts[0]}-${parts[1]}-${parts[2]}"
+                                val timePart = parts[3].split(".")
+                                if (timePart.size >= 3) {
+                                    LocalDateTime.of(parts[0].toInt(), parts[1].toInt(), parts[2].toInt(), timePart[0].toInt(), timePart[1].toInt(), timePart[2].toInt())
+                                } else {
+                                    LocalDate.parse(datePart).atStartOfDay()
+                                }
+                            } else {
+                                LocalDate.parse(dateStr).atStartOfDay()
+                            }
+                        } else if (dateStr.contains("-")) {
+                            LocalDate.parse(dateStr).atStartOfDay()
+                        } else {
+                            LocalDate.parse(dateStr, DateTimeFormatter.ofPattern("dd.MM.yyyy")).atStartOfDay()
+                        }
+                    } catch (e: Exception) { null }
 
-                    // 2. Kısım: İşlem Tutarı
-                    // Eğer virgülle ayrılmışsa, tokens[1] "-1.193", tokens[2] "00 TL" şeklinde bölünmüş olabilir...
-                    // Bu yüzden tutarı güvenli şekilde ayrıştıracağız.
                     val rawAmount: String
                     var placeIndex = 3
                     
@@ -1419,7 +1422,7 @@ class MainActivity : ComponentActivity() {
                             place = formatMerchantName(place)
                         }
                             
-                        list.add(Expense(foundDate, place, parsedAmount))
+                        list.add(Expense(date = foundDate, place = place, amount = parsedAmount))
                     }
                 }
                 
