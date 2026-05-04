@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.foundation.isSystemInDarkTheme
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -45,20 +46,23 @@ import java.time.format.DateTimeFormatter
 import java.time.temporal.TemporalAdjusters
 import java.util.*
 
+// Alt gezinme çubuğundaki (Bottom Navigation) sekmeleri tanımladığımız yapı
 enum class NavScreen(val label: String, val icon: ImageVector) {
     PANEL("Panel", Icons.Default.Dashboard),
     TRANSACTIONS("İşlemler", Icons.Default.SwapVert),
     REPORTS("Raporlar", Icons.Default.PieChart)
 }
 
+// Veritabanındaki 'expenses' (harcamalar) tablosunu temsil eden Veri Sınıfı (Entity)
 @Entity(tableName = "expenses")
 data class Expense(
-        @PrimaryKey(autoGenerate = true) val id: Int = 0,
-        val date: LocalDateTime,
-        val place: String,
-        val amount: Double
+        @PrimaryKey(autoGenerate = true) val id: Int = 0, // Otomatik artan benzersiz kimlik
+        val date: LocalDateTime, // İşlemin yapıldığı tarih ve saat
+        val place: String, // İşlemin yapıldığı yer/açıklama
+        val amount: Double // Harcama veya gelir miktarı
 )
 
+// Room veritabanının tarihleri (LocalDateTime) String olarak kaydedip, okurken tekrar tarihe çevirebilmesi için dönüştürücü
 class Converters {
     @TypeConverter
     fun fromTimestamp(value: String?): LocalDateTime? {
@@ -71,30 +75,38 @@ class Converters {
     }
 }
 
+// Veritabanı işlemleri (Okuma, Ekleme, Silme, Güncelleme) için Veri Erişim Nesnesi (Data Access Object - DAO)
 @Dao
 interface ExpenseDao {
+    // Tüm harcamaları tarihe göre azalan (en yeni en üstte) şekilde getirir
     @Query("SELECT * FROM expenses ORDER BY date DESC")
     fun getAll(): Flow<List<Expense>>
 
+    // Birden fazla harcama kaydını aynı anda veritabanına ekler
     @Insert
     suspend fun insertAll(expenses: List<Expense>)
 
+    // Veritabanındaki tüm harcamaları siler
     @Query("DELETE FROM expenses")
     suspend fun deleteAll()
 
+    // Belirli bir ID'ye sahip harcamayı siler
     @Query("DELETE FROM expenses WHERE id = :expenseId")
     suspend fun deleteById(expenseId: Int)
 
+    // Var olan bir harcamayı günceller
     @Update
     suspend fun update(expense: Expense)
 }
 
+// Uygulamamızın Room Veritabanı Sınıfı
 @Database(entities = [Expense::class], version = 2)
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun expenseDao(): ExpenseDao
 
     companion object {
+        // Veritabanı örneğinin sadece bir kere oluşturulmasını (Singleton) sağlar
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -137,6 +149,7 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
+            val isDarkTheme = isSystemInDarkTheme()
             val darkColors =
                     darkColorScheme(
                             primary = Color(0xFF6366F1),
@@ -147,13 +160,32 @@ class MainActivity : ComponentActivity() {
                             onBackground = Color.White,
                             onSurface = Color.White,
                             primaryContainer = Color(0xFF312E81),
-                            onPrimaryContainer = Color.White
+                            onPrimaryContainer = Color.White,
+                            surfaceVariant = Color(0xFF1E293B).copy(alpha = 0.5f),
+                            onSurfaceVariant = Color.Gray
                     )
+
+            val lightColors =
+                    lightColorScheme(
+                            primary = Color(0xFF6366F1),
+                            secondary = Color(0xFF10B981),
+                            tertiary = Color(0xFFF43F5E),
+                            background = Color(0xFFF8FAFC),
+                            surface = Color.White,
+                            onBackground = Color(0xFF0F172A),
+                            onSurface = Color(0xFF0F172A),
+                            primaryContainer = Color(0xFFE0E7FF),
+                            onPrimaryContainer = Color(0xFF312E81),
+                            surfaceVariant = Color(0xFFF1F5F9),
+                            onSurfaceVariant = Color.DarkGray
+                    )
+
+            val colors = if (isDarkTheme) darkColors else lightColors
 
             val db = AppDatabase.getDatabase(this)
             val dao = db.expenseDao()
 
-            MaterialTheme(colorScheme = darkColors) { ExpenseAppScreen(dao) }
+            MaterialTheme(colorScheme = colors) { ExpenseAppScreen(dao) }
         }
     }
 
@@ -162,27 +194,42 @@ class MainActivity : ComponentActivity() {
         handleSharedIntent(intent)
     }
 
+    // Dışarıdan paylaşılan bir dosya (örn. WhatsApp veya Banka ekstresi) uygulamaya gönderildiğinde çalışan fonksiyon
     private fun handleSharedIntent(intent: Intent?) {
+        // Eğer gelen işlemin türü bir "Ekle/Gönder" (ACTION_SEND) türüyse
         if (intent?.action == Intent.ACTION_SEND) {
             val type = intent.type
             if (type != null) {
-                val sharedUri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                // Tiramisu (Android 13) ve üstü için yeni, diğerleri için eski yöntemle dosya URI'sini (adresini) al
+                val sharedUri = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+                
+                // Eğer geçerli bir dosya geldiyse
                 if (sharedUri != null) {
                     lifecycleScope.launch {
                         val db = AppDatabase.getDatabase(this@MainActivity)
                         val dao = db.expenseDao()
                         
                         try {
+                            // Gelen CSV dosyasını çözümle (parse et)
                             val parsedExpenses = parseCsv(sharedUri)
+                            // Veritabanındaki eski kayıtları al
                             val existingExpenses = dao.getAll().first()
                             
+                            // Yeni eklenen verilerin sadece veritabanında "olmayanlarını" al (Tekrarları önlemek için)
                             val newUniqueExpenses = parsedExpenses.filter { parsed ->
                                 !existingExpenses.any { existing -> 
                                     existing.date == parsed.date && existing.amount == parsed.amount 
                                 }
                             }
+                            // Kendi içinde de aynı olan verileri engellemek adına ayıkla
                             val distinctNewExpenses = newUniqueExpenses.distinctBy { it.date to it.amount }
 
+                            // Eğer eklenecek yeni ve benzersiz harcamalar varsa bunları veritabanına kaydet
                             if (distinctNewExpenses.isNotEmpty()) {
                                 dao.insertAll(distinctNewExpenses)
                             }
@@ -195,12 +242,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // Uygulamanın ana ekranının ve durumlarının tutulduğu asıl Composable bileşen
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     fun ExpenseAppScreen(dao: ExpenseDao) {
         val coroutineScope = rememberCoroutineScope()
+        // Veritabanındaki harcamaları "canlı" bir liste (State) olarak dinler. Değişiklik anında ekran güncellenir.
         val expenses by dao.getAll().collectAsState(initial = emptyList())
         
+        // Ekrandaki anlık durumları (Filtre, seçilen tarih, metin araması vs.) hafızada (remember) tutarız
         var selectedFilter by remember { mutableStateOf(FilterType.ALL) }
         var referenceDate by remember { mutableStateOf(LocalDate.now()) }
         var currentScreen by remember { mutableStateOf(NavScreen.PANEL) }
@@ -293,19 +343,19 @@ class MainActivity : ComponentActivity() {
                                             dao.insertAll(fixedExpenses)
                                         }
                                     },
-                                    containerColor = Color(0xFF10B981),
-                                    contentColor = Color.White
+                                    containerColor = MaterialTheme.colorScheme.secondary,
+                                    contentColor = MaterialTheme.colorScheme.onSurface
                             ) { Icon(Icons.Default.AutoFixHigh, contentDescription = "Metinleri Düzelt") }
                         }
                         FloatingActionButton(
                                 onClick = { launcher.launch("*/*") },
-                                containerColor = Color(0xFF6366F1),
-                                contentColor = Color.White
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onSurface
                         ) { Icon(Icons.Default.UploadFile, contentDescription = "CSV Yükle") }
                     }
                 },
                 bottomBar = {
-                    Column(modifier = Modifier.background(Color(0xFF1E293B))) {
+                    Column(modifier = Modifier.background(MaterialTheme.colorScheme.surface)) {
                         if (currentScreen == NavScreen.TRANSACTIONS ||
                                         currentScreen == NavScreen.REPORTS
                         ) {
@@ -326,7 +376,7 @@ class MainActivity : ComponentActivity() {
                                                     if (currentScreen == NavScreen.TRANSACTIONS)
                                                             "İşlem ara..."
                                                     else "Raporlarda ara...",
-                                                    color = Color.Gray,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     style = MaterialTheme.typography.bodyMedium
                                             )
                                         },
@@ -334,7 +384,7 @@ class MainActivity : ComponentActivity() {
                                             Icon(
                                                     Icons.Default.Search,
                                                     contentDescription = null,
-                                                    tint = Color.Gray,
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     modifier = Modifier.size(20.dp)
                                             )
                                         },
@@ -342,19 +392,19 @@ class MainActivity : ComponentActivity() {
                                         textStyle = MaterialTheme.typography.bodyMedium,
                                         colors =
                                                 TextFieldDefaults.colors(
-                                                        focusedContainerColor = Color(0xFF0F172A),
-                                                        unfocusedContainerColor = Color(0xFF0F172A),
-                                                        focusedIndicatorColor = Color(0xFF6366F1),
+                                                        focusedContainerColor = MaterialTheme.colorScheme.background,
+                                                        unfocusedContainerColor = MaterialTheme.colorScheme.background,
+                                                        focusedIndicatorColor = MaterialTheme.colorScheme.primary,
                                                         unfocusedIndicatorColor = Color.Transparent,
-                                                        focusedTextColor = Color.White,
-                                                        unfocusedTextColor = Color.White
+                                                        focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                                                        unfocusedTextColor = MaterialTheme.colorScheme.onSurface
                                                 )
                                 )
                             }
                         }
                         NavigationBar(
-                                containerColor = Color(0xFF1E293B),
-                                contentColor = Color.White,
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
                                 tonalElevation = 0.dp,
                                 modifier = Modifier.height(64.dp)
                         ) {
@@ -377,10 +427,10 @@ class MainActivity : ComponentActivity() {
                                         },
                                         colors =
                                                 NavigationBarItemDefaults.colors(
-                                                        selectedIconColor = Color.White,
-                                                        unselectedIconColor = Color.Gray,
+                                                        selectedIconColor = MaterialTheme.colorScheme.onSurface,
+                                                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                                         indicatorColor =
-                                                                Color(0xFF6366F1).copy(alpha = 0.2f)
+                                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
                                                 )
                                 )
                             }
@@ -390,7 +440,7 @@ class MainActivity : ComponentActivity() {
         ) { paddingValues ->
             Surface(
                     modifier = Modifier.fillMaxSize().padding(paddingValues),
-                    color = Color(0xFF0F172A)
+                    color = MaterialTheme.colorScheme.background
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
                     Box(modifier = Modifier.padding(16.dp)) {
@@ -568,7 +618,7 @@ class MainActivity : ComponentActivity() {
                     ReportStatCard(
                             "Toplam Harcama",
                             totalSpending,
-                            Color(0xFFF43F5E),
+                            MaterialTheme.colorScheme.tertiary,
                             Icons.Default.TrendingDown,
                             Modifier.weight(1f)
                     )
@@ -592,7 +642,7 @@ class MainActivity : ComponentActivity() {
             }
 
             item {
-                val maxSpending = topSpendingPlaces.maxOfOrNull { Math.abs(it.second) } ?: 1.0
+                val maxSpending = topSpendingPlaces.maxOfOrNull { kotlin.math.abs(it.second) } ?: 1.0
                 DashboardCard("En Çok Harcanan Yerler") {
                     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         topSpendingPlaces.take(5).forEachIndexed { index, (place, total) ->
@@ -600,7 +650,7 @@ class MainActivity : ComponentActivity() {
                                     place = place,
                                     amount = total,
                                     color = getChartColor(index),
-                                    percentage = (Math.abs(total) / maxSpending).toFloat(),
+                                    percentage = (kotlin.math.abs(total) / maxSpending).toFloat(),
                                     modifier = Modifier.clickable { onCategoryClick(place) }
                             )
                         }
@@ -609,7 +659,7 @@ class MainActivity : ComponentActivity() {
                             Text(
                                     "Daha Fazla...",
                                     style = MaterialTheme.typography.labelLarge,
-                                    color = Color(0xFF6366F1),
+                                    color = MaterialTheme.colorScheme.primary,
                                     fontWeight = FontWeight.Bold,
                                     modifier =
                                             Modifier.padding(top = 8.dp).clickable {
@@ -634,7 +684,7 @@ class MainActivity : ComponentActivity() {
         Card(
                 modifier = modifier,
                 shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
                 Icon(
@@ -644,13 +694,13 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.size(24.dp)
                 )
                 Spacer(modifier = Modifier.height(16.dp))
-                Text(label, style = MaterialTheme.typography.labelMedium, color = Color.Gray)
+                Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(
                         if (label == "İşlem Sayısı") "${value.toInt()}"
                         else "${"%.2f".format(value)} ₺",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
-                        color = Color.White
+                        color = MaterialTheme.colorScheme.onSurface
                 )
             }
         }
@@ -670,17 +720,17 @@ class MainActivity : ComponentActivity() {
 
         ModalBottomSheet(
                 onDismissRequest = onDismiss,
-                containerColor = Color(0xFF1E293B),
-                dragHandle = { BottomSheetDefaults.DragHandle(color = Color.Gray) }
+                containerColor = MaterialTheme.colorScheme.surface,
+                dragHandle = { BottomSheetDefaults.DragHandle(color = MaterialTheme.colorScheme.onSurfaceVariant) }
         ) {
             Column(modifier = Modifier.fillMaxWidth().padding(24.dp).navigationBarsPadding()) {
                 Text(
                         category,
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.Black,
-                        color = Color.White
+                        color = MaterialTheme.colorScheme.onSurface
                 )
-                Text("Kategori Analizi", color = Color(0xFF6366F1), fontWeight = FontWeight.Bold)
+                Text("Kategori Analizi", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
 
                 Spacer(modifier = Modifier.height(24.dp))
 
@@ -690,39 +740,39 @@ class MainActivity : ComponentActivity() {
                 ) {
                     Card(
                             modifier = Modifier.weight(1f),
-                            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.background),
                             shape = RoundedCornerShape(16.dp)
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             Text(
                                     "Toplam",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = Color.Gray
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(
                                     "${"%.2f".format(totalSpent)} ₺",
                                     style = MaterialTheme.typography.titleLarge,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color.White
+                                    color = MaterialTheme.colorScheme.onSurface
                             )
                         }
                     }
                     Card(
                             modifier = Modifier.weight(1f),
-                            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.background),
                             shape = RoundedCornerShape(16.dp)
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             Text(
                                     "Pay",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = Color.Gray
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(
                                     "%${"%.1f".format(percentage)}",
                                     style = MaterialTheme.typography.titleLarge,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color(0xFF10B981)
+                                    color = MaterialTheme.colorScheme.secondary
                             )
                         }
                     }
@@ -733,7 +783,7 @@ class MainActivity : ComponentActivity() {
                         "İşlem Geçmişi",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
-                        color = Color.White
+                        color = MaterialTheme.colorScheme.onSurface
                 )
                 Spacer(modifier = Modifier.height(12.dp))
 
@@ -756,15 +806,15 @@ class MainActivity : ComponentActivity() {
     ) {
         ModalBottomSheet(
                 onDismissRequest = onDismiss,
-                containerColor = Color(0xFF1E293B),
-                dragHandle = { BottomSheetDefaults.DragHandle(color = Color.Gray) }
+                containerColor = MaterialTheme.colorScheme.surface,
+                dragHandle = { BottomSheetDefaults.DragHandle(color = MaterialTheme.colorScheme.onSurfaceVariant) }
         ) {
             Column(modifier = Modifier.fillMaxWidth().padding(24.dp).navigationBarsPadding()) {
                 Text(
                         "Tüm Kategoriler",
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Black,
-                        color = Color.White
+                        color = MaterialTheme.colorScheme.onSurface
                 )
                 Spacer(modifier = Modifier.height(16.dp))
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -802,7 +852,7 @@ class MainActivity : ComponentActivity() {
                                     Text(
                                             text = cleanPlace,
                                             style = MaterialTheme.typography.bodyMedium,
-                                            color = Color.White,
+                                            color = MaterialTheme.colorScheme.onSurface,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                     )
@@ -812,11 +862,11 @@ class MainActivity : ComponentActivity() {
                                         text = "${"%.2f".format(amount)} ₺",
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.Bold,
-                                        color = Color.White,
+                                        color = MaterialTheme.colorScheme.onSurface,
                                         textAlign = TextAlign.End
                                 )
                             }
-                            Divider(color = Color.Gray.copy(alpha = 0.1f))
+                            Divider(color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.1f))
                         }
                     }
                 }
@@ -831,17 +881,17 @@ class MainActivity : ComponentActivity() {
         val balance = totalIncome + totalExpense
 
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            SummaryStatCard("Toplam Gelir", totalIncome, Color(0xFF10B981), Modifier.fillMaxWidth())
+            SummaryStatCard("Toplam Gelir", totalIncome, MaterialTheme.colorScheme.secondary, Modifier.fillMaxWidth())
             SummaryStatCard(
                     "Toplam Gider",
                     totalExpense,
-                    Color(0xFFF43F5E),
+                    MaterialTheme.colorScheme.tertiary,
                     Modifier.fillMaxWidth()
             )
             SummaryStatCard(
                     "Net Bakiye",
                     balance,
-                    if (balance >= 0) Color(0xFF6366F1) else Color(0xFFF43F5E),
+                    if (balance >= 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary,
                     Modifier.fillMaxWidth()
             )
         }
@@ -852,7 +902,7 @@ class MainActivity : ComponentActivity() {
         Card(
                 modifier = modifier,
                 shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
                 Box(
@@ -873,7 +923,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                 Spacer(modifier = Modifier.height(16.dp))
-                Text(label, style = MaterialTheme.typography.labelMedium, color = Color.Gray)
+                Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(
                         "${"%.2f".format(amount)} ₺",
                         style = MaterialTheme.typography.titleLarge,
@@ -889,7 +939,7 @@ class MainActivity : ComponentActivity() {
         Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
                 Text(
@@ -952,7 +1002,7 @@ class MainActivity : ComponentActivity() {
                             text = cleanPlace,
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = Color.White,
+                            color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                     )
@@ -973,7 +1023,7 @@ class MainActivity : ComponentActivity() {
                             Modifier.fillMaxWidth()
                                     .height(4.dp)
                                     .background(
-                                            Color.Gray.copy(alpha = 0.1f),
+                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.1f),
                                             RoundedCornerShape(2.dp)
                                     )
             ) {
@@ -987,13 +1037,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    @Composable
     fun getChartColor(index: Int): Color {
         val colors =
                 listOf(
-                        Color(0xFF6366F1),
-                        Color(0xFF10B981),
+                        MaterialTheme.colorScheme.primary,
+                        MaterialTheme.colorScheme.secondary,
                         Color(0xFFF59E0B),
-                        Color(0xFFF43F5E),
+                        MaterialTheme.colorScheme.tertiary,
                         Color(0xFF8B5CF6),
                         Color(0xFF06B6D4)
                 )
@@ -1008,7 +1059,7 @@ class MainActivity : ComponentActivity() {
                 shape = RoundedCornerShape(16.dp),
                 colors =
                         CardDefaults.cardColors(
-                                containerColor = Color(0xFF1E293B).copy(alpha = 0.5f)
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant
                         )
         ) {
             Row(
@@ -1017,17 +1068,17 @@ class MainActivity : ComponentActivity() {
                     verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(exp.place, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text(exp.place, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
                     Text(
                             exp.date.format(dateFormatter),
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color.Gray
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 Text(
                         "${if (exp.amount > 0) "+" else ""}${"%.2f".format(exp.amount)} ₺",
                         fontWeight = FontWeight.Black,
-                        color = if (exp.amount < 0) Color(0xFFF43F5E) else Color(0xFF10B981)
+                        color = if (exp.amount < 0) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.secondary
                 )
             }
         }
@@ -1092,12 +1143,12 @@ class MainActivity : ComponentActivity() {
                                     }
                             )
                         },
-                        modifier = Modifier.background(Color(0xFF1E293B), RoundedCornerShape(12.dp))
+                        modifier = Modifier.background(MaterialTheme.colorScheme.surface, RoundedCornerShape(12.dp))
                 ) {
                     Icon(
                             Icons.Default.KeyboardArrowLeft,
                             contentDescription = null,
-                            tint = Color.White
+                            tint = MaterialTheme.colorScheme.onSurface
                     )
                 }
                 Spacer(modifier = Modifier.width(12.dp))
@@ -1109,7 +1160,7 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.height(44.dp).widthIn(min = 180.dp),
                         shape = RoundedCornerShape(22.dp),
                         color = Color.Transparent,
-                        border = BorderStroke(2.dp, Color(0xFF6366F1).copy(alpha = 0.5f))
+                        border = BorderStroke(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
                 ) {
                     Row(
                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
@@ -1123,7 +1174,7 @@ class MainActivity : ComponentActivity() {
                                         )
                                                 selectedFilter.label
                                         else rangeLabel,
-                                color = Color.White,
+                                color = MaterialTheme.colorScheme.onSurface,
                                 fontWeight = FontWeight.Bold,
                                 style = MaterialTheme.typography.bodyMedium
                         )
@@ -1131,7 +1182,7 @@ class MainActivity : ComponentActivity() {
                         Icon(
                                 Icons.Default.KeyboardArrowDown,
                                 contentDescription = null,
-                                tint = Color.Gray,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(20.dp)
                         )
                     }
@@ -1140,7 +1191,7 @@ class MainActivity : ComponentActivity() {
                 DropdownMenu(
                         expanded = expanded,
                         onDismissRequest = { expanded = false },
-                        modifier = Modifier.background(Color(0xFF1E293B))
+                        modifier = Modifier.background(MaterialTheme.colorScheme.surface)
                 ) {
                     FilterType.values().forEach { filter ->
                         DropdownMenuItem(
@@ -1148,8 +1199,8 @@ class MainActivity : ComponentActivity() {
                                     Text(
                                             filter.label,
                                             color =
-                                                    if (selectedFilter == filter) Color(0xFF6366F1)
-                                                    else Color.White
+                                                    if (selectedFilter == filter) MaterialTheme.colorScheme.primary
+                                                    else MaterialTheme.colorScheme.onSurface
                                     )
                                 },
                                 onClick = {
@@ -1175,12 +1226,12 @@ class MainActivity : ComponentActivity() {
                                     }
                             )
                         },
-                        modifier = Modifier.background(Color(0xFF1E293B), RoundedCornerShape(12.dp))
+                        modifier = Modifier.background(MaterialTheme.colorScheme.surface, RoundedCornerShape(12.dp))
                 ) {
                     Icon(
                             Icons.Default.KeyboardArrowRight,
                             contentDescription = null,
-                            tint = Color.White
+                            tint = MaterialTheme.colorScheme.onSurface
                     )
                 }
             }
@@ -1250,11 +1301,11 @@ class MainActivity : ComponentActivity() {
                 dismissButton = { TextButton(onClick = onDismiss) { Text("İptal") } },
                 colors =
                         DatePickerDefaults.colors(
-                                containerColor = Color(0xFF1E293B),
-                                titleContentColor = Color.White,
-                                headlineContentColor = Color.White,
-                                selectedDayContainerColor = Color(0xFF6366F1),
-                                todayContentColor = Color(0xFF6366F1)
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                titleContentColor = MaterialTheme.colorScheme.onSurface,
+                                headlineContentColor = MaterialTheme.colorScheme.onSurface,
+                                selectedDayContainerColor = MaterialTheme.colorScheme.primary,
+                                todayContentColor = MaterialTheme.colorScheme.primary
                         )
         ) {
             DateRangePicker(
@@ -1264,21 +1315,21 @@ class MainActivity : ComponentActivity() {
                         Text(
                                 "Tarih Aralığı Seçin",
                                 modifier = Modifier.padding(16.dp),
-                                color = Color.White
+                                color = MaterialTheme.colorScheme.onSurface
                         )
                     },
                     headline = {
-                        Text("Aralık Seçin", modifier = Modifier.padding(16.dp), color = Color.Gray)
+                        Text("Aralık Seçin", modifier = Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     },
                     showModeToggle = false,
                     colors =
                             DatePickerDefaults.colors(
-                                    containerColor = Color(0xFF1E293B),
-                                    titleContentColor = Color.White,
-                                    headlineContentColor = Color.White,
-                                    dayContentColor = Color.White,
-                                    selectedDayContainerColor = Color(0xFF6366F1),
-                                    todayContentColor = Color(0xFF6366F1)
+                                    containerColor = MaterialTheme.colorScheme.surface,
+                                    titleContentColor = MaterialTheme.colorScheme.onSurface,
+                                    headlineContentColor = MaterialTheme.colorScheme.onSurface,
+                                    dayContentColor = MaterialTheme.colorScheme.onSurface,
+                                    selectedDayContainerColor = MaterialTheme.colorScheme.primary,
+                                    todayContentColor = MaterialTheme.colorScheme.primary
                             )
             )
         }
@@ -1336,14 +1387,17 @@ class MainActivity : ComponentActivity() {
         return result
     }
 
+    // Ekstre dosyalarından (CSV) veya bankalardan gelen listelerden veriyi çözümleyen ana fonksiyon
     private fun parseCsv(uri: Uri): List<Expense> {
+        // Türkiye'deki bankaların CSV'leri genellikle farklı Türkçe dil paketleri ile kaydedilir, hepsini deniyoruz
         val allEncodings = listOf("UTF-8", "Windows-1254", "ISO-8859-9", "ISO-8859-1")
-        // Tarihle mi başlıyor diye test etmek için, örn: 2026-04-01-10... veya 2026-04-01
+        // Dosyanın bir "tarih" formatıyla mı başladığını test etmek için Regex (örn: 2026-04-01 veya 01.04.2026)
         val startWithDateRegex = Regex("^(\\d{4}-\\d{2}-\\d{2}|\\d{2}\\.\\d{2}\\.\\d{4})")
 
         for (encoding in allEncodings) {
             val list = mutableListOf<Expense>()
             try {
+                // Eklenen dosyanın verilerini oku
                 val inputStream = contentResolver.openInputStream(uri) ?: continue
                 val content = inputStream.bufferedReader(charset(encoding)).readText()
                 inputStream.close()
@@ -1351,19 +1405,22 @@ class MainActivity : ComponentActivity() {
                 content.lines().forEach { line ->
                     val trimmedLine = line.trim()
                     
+                    // Satır gerçek bir işlem tarihi içermiyorsa (örneğin başlık satırı veya gereksiz açıklamaysa) geç
                     if (!startWithDateRegex.containsMatchIn(trimmedLine)) {
                         return@forEach
                     }
                     
+                    // CSV içinde veriyi birbirinden ayıran (noktalı virgül, sekme, veya virgül) işareti tespit et
                     val delimiter = if (trimmedLine.count { it == ';' } >= 3) ';' else if (trimmedLine.count { it == '\t' } >= 3) '\t' else ','
                     val tokens = trimmedLine.split(delimiter).map { it.trim() }
                     
                     if (tokens.size < 4) return@forEach
 
+                    // 1. Kısım: Tarih dönüştürme işlemi
                     val dateStr = tokens[0]
                     val foundDate = try {
                         if (dateStr.contains("-") && dateStr.contains(".")) {
-                            // Format: 2026-05-01-16.18.25.544143
+                            // "2026-05-01-16.18.25" gibi kompleks formattaki banka tarihini LocalDateTime'a dönüştür
                             val parts = dateStr.split("-")
                             if (parts.size >= 4) {
                                 val datePart = "${parts[0]}-${parts[1]}-${parts[2]}"
@@ -1383,50 +1440,51 @@ class MainActivity : ComponentActivity() {
                         }
                     } catch (e: Exception) { null }
 
+                    // 2. Kısım: Tutarın (Amount) çevrilmesi
                     val rawAmount: String
                     var placeIndex = 3
                     
                     if (delimiter == ',') {
                         // Eğer rakam virgülle bölünmüşse (örn "-1.193,00 TL"), tokens[1]="-1.193", tokens[2]="00 TL"
-                        // Bakiye tokens[3]="-30.833", tokens[4]="16 TL" gibi gidiyor demektir.
                         // Açıklama ise en sağda kalır.
                         rawAmount = tokens[1] + "," + (if (tokens.size > 2) tokens[2] else "00")
                         
-                        // Açıklamayı bulmak için TL vs. geçen tüm indeksleri atlayıp metni en sondan bulalım
+                        // Açıklamayı bulmak için metni en sondan tarayan karmaşık arama işlemi
                         placeIndex = tokens.indexOfLast { !it.contains("TL", ignoreCase = true) && !it.matches(Regex(".*[0-9.,]+.*")) }
                         if (placeIndex <= 2) {
                              placeIndex = tokens.size - 1
                         }
                     } else {
+                        // Eğer düzgün bir CSV ayırıcısı kullanılmışsa direkt olarak ikinci sütun (tutar)
                         rawAmount = tokens[1]
                     }
                     
+                    // TL gibi fazlalıkları temizleyip harcamayı matematiksel Double tipe (virgüllü sayıya) dönüştür
                     val parsedAmount = rawAmount.replace(Regex("[^0-9,-]"), "").replace(",", ".").toDoubleOrNull()
                     
-                    // 3. Kısım: Bakiye -> TAMAMEN YOK SAYIYORUZ.
+                    // 3. Kısım: Bakiye -> Bizim programımız sadece harcamalarla ilgilendiği için Banka Bakiyesini TAMAMEN YOK SAYIYORUZ.
                     
-                    // 4. Kısım: Açıklama / İşlem Başlığı
+                    // 4. Kısım: Açıklama / İşlem Başlığı (Kimin nereden alışveriş yaptığı)
                     if (foundDate != null && parsedAmount != null) {
                         var place = if (delimiter == ',') {
-                            // Virgülle parçalandıysa açıklama genelde en sağdadır
                             tokens.drop(placeIndex).joinToString(",").replace(Regex("\\s+"), " ").trim()
                         } else {
-                            // Noktalı virgülle veya sekmeyle düzgün ayrılmışsa her zaman 3. indekstir
                             tokens.getOrNull(3)?.trim() ?: "İşlem"
                         }
                         
                         if (place.isEmpty() || place.contains("TL", true)) {
                             place = "İşlem"
                         } else {
-                            // Cihaza ve CSV encodingine göre uymayan özel Türkçe karakterleri düzelt
+                            // Cihaza ve CSV encodingine göre uymayan özel Türkçe/Bozuk karakterlerden mağaza ismini kurtar
                             place = formatMerchantName(place)
                         }
                             
+                        // Sonuçları listemize ekle
                         list.add(Expense(date = foundDate, place = place, amount = parsedAmount))
                     }
                 }
                 
-                // Bu encoding ile sorunsuz ayrıştırdıysak bitir ve döndür
+                // Bu encoding dili (örneğin UTF-8) ile CSV dosyasını sorunsuz ayrıştırdıysak metodu bitir ve sonucu döndür
                 if (list.isNotEmpty()) {
                     return list
                 }
